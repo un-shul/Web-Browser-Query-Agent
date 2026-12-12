@@ -7,7 +7,8 @@ dependency is missing.
 This document describes *what the system does*. The measurements behind each
 threshold and the reasoning for each design decision live in
 [PROJECT_GUIDE.md](PROJECT_GUIDE.md); setup and deployment steps are in the
-[README](../README.md).
+[README](../README.md); simplified diagrams for presenting the design are in
+[flowcharts.md](flowcharts.md).
 
 ## System context
 
