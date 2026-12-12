@@ -1,15 +1,17 @@
 """Train the query-validity classifier.
 
 Fits a logistic regression over sentence embeddings of
-augmented_query_dataset.csv and writes three artifacts:
+data/augmented_query_dataset.csv and writes up to three artifacts:
 
-  classifier.json  -- plain coefficients. Small, committed to the repo, and
-                      loadable with no sklearn and no pickle. This is what
-                      classifier.py prefers at runtime.
-  classifier.pkl   -- the sklearn estimator, for anyone who wants it.
-  embedding_model/ -- a local copy of the sentence transformer.
+  data/classifier-<dim>.json -- plain coefficients. Small, and loadable with
+                                no sklearn and no pickle. This is what
+                                classifier.py prefers at runtime; the 384-dim
+                                one is committed.
+  data/classifier.pkl        -- the sklearn estimator (--provider local only).
+  embedding_model/           -- a local copy of the sentence transformer
+                                (--provider local only).
 
-Only classifier.json is required to run the app; the other two are
+Only the JSON artifact is required to run the app; the other two are
 conveniences. Reports cross-validated accuracy so the number quoted for this
 model is measured rather than assumed.
 
@@ -18,8 +20,8 @@ classifier trained on 384-dim MiniLM vectors is meaningless applied to 768-dim
 Gemini ones. classifier.py selects by dimension at load time, so both can coexist
 and the gate keeps working whichever backend is active.
 
-    python train_classifier.py                # local MiniLM, 384 dims
-    python train_classifier.py --provider gemini   # hosted, 768 dims
+    python scripts/train_classifier.py                     # local MiniLM, 384 dims
+    python scripts/train_classifier.py --provider gemini   # hosted, 768 dims
 """
 
 

@@ -1,4 +1,8 @@
-"""Semantic cache over ChromaDB, with freshness.
+"""Semantic cache with freshness.
+
+ChromaDBCache is the local backend and UpstashCache the production one. They
+share everything except the storage calls, and get_cache() picks one from
+VECTOR_STORE.
 
 Answers are keyed by embedding, so a paraphrase of an earlier question reuses
 its answer. The addition here is that reuse is now bounded by time: every
@@ -16,7 +20,7 @@ Metadata schema 2:
     volatility       str   static | slow | dynamic | realtime | unknown
     created_at       int   epoch seconds, UTC
     expires_at       int   epoch seconds, UTC
-    ttl_seconds      int   as resolved by volatility_policy
+    ttl_seconds      int   as resolved by volatility.ttl_for
     source_urls      str   json.dumps([...]) -- Chroma rejects list values
     router_source    str   how volatility was decided
     schema_version   int   2
@@ -537,8 +541,9 @@ class ChromaDBCache:
     def find_similar_query(self, new_query, threshold=None):
         """Nearest fresh neighbour above `threshold`, or (None, None).
 
-        This is the no-LLM path: used when no provider is reachable, and by
-        callers that predate the candidate API.
+        The single-candidate API from before reranking. Nothing in the app
+        calls it any more -- the pipeline's no-LLM fallback is
+        reranker._threshold_fallback -- but the tests still pin its behaviour.
         """
         threshold = config.LEGACY_SIM_THRESHOLD if threshold is None else threshold
         fresh, _ = self.find_similar_candidates(new_query, k=1, floor=threshold)

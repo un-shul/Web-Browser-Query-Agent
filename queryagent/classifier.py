@@ -1,19 +1,22 @@
 """Query validity classifier.
 
-A logistic regression over sentence embeddings, trained by train_classifier.py
-on augmented_query_dataset.csv. It is the cheap first gate in the pipeline:
-obvious junk is rejected here without spending an LLM call, and it remains the
-offline fallback whenever no LLM is reachable.
+A logistic regression over sentence embeddings, trained by
+scripts/train_classifier.py on data/augmented_query_dataset.csv. It is a cheap
+gate ahead of the router: obvious junk is rejected here without spending an
+LLM call, and it remains the offline fallback whenever no LLM is reachable.
 
-Artifacts are loaded in this order:
+Artifacts are loaded from data/ in this order:
 
-  1. classifier.json -- plain coefficients, ~8KB, committed to the repo.
-     No sklearn needed at runtime, no pickle version risk, no unpickle cost
-     on a cold start.
-  2. classifier.pkl  -- the original sklearn artifact, if present.
+  1. JSON coefficients, ~9KB: classifier-<dim>.json for the active embedder,
+     then classifier.json, then any other classifier-*.json. No sklearn
+     needed at runtime, no pickle version risk, no unpickle cost on a cold
+     start. Only classifier-384.json is committed.
+  2. classifier.pkl -- the original sklearn artifact, if present.
 
-If neither loads, classify_query_with_confidence returns ("unknown", None)
-rather than raising, so the app still starts and the router handles validity.
+An artifact whose dimension does not match the embedder disables the gate,
+logged once. If nothing loads, classify_query_with_confidence returns
+("unknown", None) rather than raising, so the app still starts and the router
+handles validity.
 """
 
 from __future__ import annotations

@@ -2,17 +2,22 @@
 
 Embedding similarity answers "are these about the same subject", which is not
 the same as "does this cached answer answer the new question". On MiniLM,
-"capital of France" and "capital of Italy" sit around 0.8 cosine, comfortably
-above the old 0.75 accept threshold -- so the cache would serve Rome for
-Paris.
+"symptoms of type 1 diabetes" and "type 2 diabetes" sit at 0.806 cosine, above
+the old 0.75 accept threshold -- so the cache would serve one disease's
+symptoms for the other.
 
-Retrieval therefore keeps a low floor (0.60) for recall, and acceptance moves
-here. One call judges every candidate at once:
+Retrieval therefore keeps a low floor (CANDIDATE_FLOOR: 0.60 on MiniLM, 0.80
+on Gemini) for recall, and acceptance moves here. One call judges every
+candidate at once:
 
-    top similarity >= 0.93   ->  0 calls   accept; effectively the same query
-    no fresh candidates      ->  0 calls   miss
-    anything in between      ->  1 call    the model decides
-    no LLM reachable         ->  0 calls   fall back to the old 0.75 rule
+    no fresh candidates          ->  0 calls   miss
+    polarity/direction conflict  ->  0 calls   reject; see mismatch.py
+    top similarity >= AUTO_ACCEPT_SIM, no conflict of any kind
+                                 ->  0 calls   accept; effectively the same
+                                               query (0.93 MiniLM, 0.995 Gemini)
+    anything in between          ->  1 call    the model decides
+    no LLM reachable             ->  0 calls   guard, then LEGACY_SIM_THRESHOLD
+                                               (0.75 MiniLM, 0.93 Gemini)
 """
 
 from __future__ import annotations
@@ -201,8 +206,9 @@ def _threshold_fallback(
 ) -> RerankResult:
     """No verifier available, so use the pre-LLM rule.
 
-    Deliberately the original 0.75 threshold: degraded mode should be exactly
-    as good as the app was before this layer existed, not worse.
+    Deliberately the original threshold -- 0.75 on MiniLM, 0.93 as its
+    equivalent on Gemini: degraded mode should be exactly as good as the app
+    was before this layer existed, not worse.
     """
     accept = top_similarity >= config.LEGACY_SIM_THRESHOLD
     return RerankResult(

@@ -1,3 +1,9 @@
+#!/usr/bin/env python3
+"""Command-line cache admin.
+
+Works on whichever backend VECTOR_STORE selects: ChromaDB locally, Upstash
+Vector in production. Usage examples are at the end of this file.
+"""
 
 import os
 import sys
@@ -8,13 +14,6 @@ import sys
 # not what anyone types.
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-
-
-#!/usr/bin/env python3
-"""
-Cache management tool for ChromaDB cache
-"""
-
 import argparse
 from queryagent.cache import (
     view_all_cache, search_cache, delete_cache_item, 
@@ -22,7 +21,7 @@ from queryagent.cache import (
 )
 
 def main():
-    parser = argparse.ArgumentParser(description='ChromaDB Cache Manager')
+    parser = argparse.ArgumentParser(description='Cache manager for the configured vector store')
     parser.add_argument('action', choices=['view', 'search', 'delete', 'clear', 'stats'], 
                        help='Action to perform')
     parser.add_argument('--query', '-q', help='Query text for search/delete')
@@ -93,23 +92,23 @@ if __name__ == "__main__":
 
 '''
 # View all cached queries (first 10)
-python cache_manager.py view
+python scripts/cache_manager.py view
 
 # View more items
-python cache_manager.py view --limit 20
+python scripts/cache_manager.py view --limit 20
 
 # Search for specific queries
-python cache_manager.py search --query "python"
+python scripts/cache_manager.py search --query "python"
 
 # Delete by query text
-python cache_manager.py delete --query "python"
+python scripts/cache_manager.py delete --query "python"
 
 # Delete by ID
-python cache_manager.py delete --id "abc123-def456"
+python scripts/cache_manager.py delete --id "abc123-def456"
 
 # Clear entire cache
-python cache_manager.py clear
+python scripts/cache_manager.py clear
 
 # Get cache statistics
-python cache_manager.py stats
+python scripts/cache_manager.py stats
 '''

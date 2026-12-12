@@ -1,5 +1,3 @@
-
-
 #!/usr/bin/env python3
 """Check a deployment's configuration before pushing it.
 
@@ -7,8 +5,8 @@ Every check is a live call, because the failures that matter are the ones a
 config file cannot show: a retired model id, an index created with the wrong
 dimension, a key that was never activated.
 
-    python preflight.py            # check the current environment
-    python preflight.py --prod     # check it as production would be configured
+    python scripts/preflight.py          # check the current environment
+    python scripts/preflight.py --prod   # check it as production would be configured
 """
 
 from __future__ import annotations

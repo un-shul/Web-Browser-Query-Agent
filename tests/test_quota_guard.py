@@ -154,8 +154,10 @@ def test_realtime_queries_never_reach_the_reranker(cache, fake_llm):
 def test_worst_case_is_two_calls(cache, fake_llm, monkeypatch):
     """A cold ambiguous query with mid-similarity candidates: router + rerank.
 
-    Two is the ceiling. Against Groq's ~14,400 requests/day that is still
-    7,000+ queries, so the budget is not the binding constraint.
+    Two is the ceiling for the decision layer. A production cache miss adds
+    one summarisation call, which this test does not exercise, so the worst
+    case is three: still 4,800 queries against Groq's ~14,400 requests/day,
+    so the budget is not the binding constraint.
     """
     from queryagent import pipeline
     monkeypatch.setattr(config, "AUTO_ACCEPT_SIM", 0.999)

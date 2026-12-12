@@ -15,6 +15,7 @@ URL falls through a chain:
   2. Playwright, if enabled -- for pages that render via JS (local only,
      cannot run on serverless)
   3. Tavily's raw_content from the original search response
+  4. whichever text was longest, down to the search snippet
 
 Step 3 matters for deployment: datacenter IPs get blocked by many sites, and
 raw_content was already paid for by the search call, so it costs nothing
@@ -70,7 +71,7 @@ class PageContent:
     url: str
     title: str
     text: str
-    via: str  # "scrape" | "playwright" | "provider" | "none"
+    via: str  # "scrape" | "playwright" | "provider" | "snippet" | "none"
 
 
 @dataclass
@@ -284,7 +285,8 @@ def fetch_contents(
 
 
 # --- Backwards-compatible shims ---------------------------------------------
-# app.py and main.py still call these; the pipeline refactor removes them.
+# The pre-pipeline API. Nothing in this repository calls these any more: the
+# pipeline uses search() and fetch_contents() directly.
 
 
 def search_duckduckgo(query: str, max_results: int = 5, max_retries: int = 3) -> List[str]:

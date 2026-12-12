@@ -1,15 +1,16 @@
-"""LLM query router: validity and volatility in one call.
+"""LLM query router: validity, refusal and volatility in one call.
 
-Bundling both into one call is the single biggest quota decision here. Asking
-separately would double the spend for no extra information.
+Bundling them into one call is the single biggest quota decision here. Asking
+separately would multiply the spend for no extra information.
 
 Everything cheap runs first, and each early exit is a call not spent:
 
     cheap gates      ->  0 calls   length, charset
+    refusal regex    ->  0 calls   safety.check; nothing is memoised or stored
     memo             ->  0 calls   this query was routed recently
     classifier       ->  0 calls   confidently junk
     realtime regex   ->  0 calls   "live score", "stock price", "weather now"
-    router           ->  1 call    everything else
+    router           ->  1 call    everything else, refusal included
 
 The regex result is also kept as an escalation floor, so the LLM can raise
 volatility but never lower it below what the heuristics detected.

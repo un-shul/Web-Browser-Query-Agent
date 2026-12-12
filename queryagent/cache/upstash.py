@@ -1,11 +1,9 @@
-"""Vector-store backends behind one interface.
+"""Upstash Vector over its REST API: the production vector store.
 
-  chroma    on-disk ChromaDB. Development default; needs a writable filesystem.
-  upstash   Upstash Vector over REST. Needed for serverless, where there is no
-            writable disk, so chromadb.PersistentClient has nowhere to live.
-
-Both speak the Candidate/metadata shape defined in cache_chromadb, so the
-pipeline does not know or care which is active.
+Serverless has no writable disk, so chromadb.PersistentClient has nowhere to
+live there. UpstashCache in queryagent/cache/__init__.py wraps this client and
+speaks the same Candidate/metadata shape as ChromaDBCache, so the pipeline
+does not know or care which backend VECTOR_STORE selected.
 """
 
 from __future__ import annotations
