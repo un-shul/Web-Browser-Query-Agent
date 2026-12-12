@@ -1,350 +1,415 @@
-# Web Search Agent - Architecture Documentation
+# Architecture
 
-## 🎯 System Overview
+How the Web Browser Query Agent is put together: the components, the path a
+query takes through them, the two backend stacks, and what happens when a
+dependency is missing.
 
-A **multi-interface web search agent** that intelligently processes user queries, validates them using machine learning, searches the web, scrapes content, and provides AI-powered summaries with intelligent caching using vector databases.
+This document describes *what the system does*. The measurements behind each
+threshold and the reasoning for each design decision live in
+[PROJECT_GUIDE.md](PROJECT_GUIDE.md); setup and deployment steps are in the
+[README](../README.md).
 
-## 🏗️ High-Level Architecture
-
-```
-┌─────────────────────────────────────────────────────────────────┐
-│                    WEB SEARCH AGENT SYSTEM                     │
-├─────────────────────────────────────────────────────────────────┤
-│                                                                 │
-│  ┌─────────────────┐              ┌─────────────────┐          │
-│  │   Web Interface │              │ CLI Interface   │          │
-│  │    (Flask)      │              │   (main.py)     │          │
-│  └─────────────────┘              └─────────────────┘          │
-│           │                                │                   │
-│           └────────────────┬───────────────┘                   │
-│                           │                                   │
-│  ┌─────────────────────────────────────────────────────────────┤
-│  │                  CORE PROCESSING PIPELINE                   │
-│  │                                                             │
-│  │  ┌─────────────┐  ┌─────────────┐  ┌─────────────┐        │
-│  │  │   Query     │  │   Vector    │  │    Web      │        │
-│  │  │ Classifier  │  │   Cache     │  │  Scraper    │        │
-│  │  │ (ML Model)  │  │ (ChromaDB)  │  │             │        │
-│  │  └─────────────┘  └─────────────┘  └─────────────┘        │
-│  │                                                             │
-│  │              ┌─────────────────────────────────────────────┤
-│  │              │         TEXT SUMMARIZATION                  │
-│  │              │        (Transformer Model)                  │
-│  │              └─────────────────────────────────────────────┤
-│  └─────────────────────────────────────────────────────────────┘
-│                                                                 │
-│  ┌─────────────────────────────────────────────────────────────┤
-│  │                     DATA LAYER                              │
-│  │                                                             │
-│  │  ┌─────────────┐  ┌─────────────┐  ┌─────────────┐        │
-│  │  │ ChromaDB    │  │ ML Models   │  │  Web APIs   │        │
-│  │  │ (Vectors)   │  │ (Pickle)    │  │(DuckDuckGo) │        │
-│  │  └─────────────┘  └─────────────┘  └─────────────┘        │
-│  └─────────────────────────────────────────────────────────────┘
-└─────────────────────────────────────────────────────────────────┘
-```
-
-## 🔧 Engineering Choices & Decisions
-
-### 1. **Dual Interface Architecture**
-**Choice**: Flask web interface + CLI interface
-**Reasoning**: 
-- Web interface for user-friendly interaction with real-time progress
-- CLI for automation, scripting, and developer testing
-- Both share the same core processing pipeline
-
-### 2. **Vector Database Migration**
-**Choice**: ChromaDB over Pickle-based cache
-**Reasoning**:
-- **Performance**: O(log n) vs O(n) search complexity
-- **Scalability**: Handles millions of vectors efficiently
-- **Reliability**: Robust database vs fragile pickle files
-- **Memory**: Optimized storage vs loading everything in RAM
-
-### 3. **ML-based Query Validation**
-**Choice**: Sentence transformers + trained classifier
-**Reasoning**:
-- Prevents wasted API calls on invalid queries
-- Semantic understanding rather than simple keyword matching
-- Trained on domain-specific data for better accuracy
-
-### 4. **Real-time Progress Updates**
-**Choice**: Server-Sent Events (SSE) over WebSockets
-**Reasoning**:
-- Simpler implementation for one-way communication
-- Better for progress updates and notifications
-- Native browser support, no additional libraries needed
-
-## 📊 Detailed System Flow
-
-### **Main Processing Pipeline**
+## System context
 
 ```mermaid
-graph TD
-    A[User Input] --> B{Query Validation}
-    B -->|Invalid| C[Return Error]
-    B -->|Valid| D[Check Vector Cache]
-    D -->|Cache Hit| E[Return Cached Summary]
-    D -->|Cache Miss| F[Web Search]
-    F --> G[Scrape Top 5 Pages]
-    G --> H[Content Extraction]
-    H --> I[Text Summarization]
-    I --> J[Store in Vector Cache]
-    J --> K[Return Summary]
-    
-    style A fill:#e1f5fe
-    style E fill:#c8e6c9
-    style K fill:#c8e6c9
-    style C fill:#ffcdd2
+flowchart LR
+    subgraph clients["Clients"]
+        browser["Browser<br/>templates/ + static/"]
+        cli["Terminal<br/>main.py"]
+    end
+
+    subgraph proc["Python process"]
+        flask["app.py<br/>HTTP routes, SSE"]
+        pipeline["queryagent.pipeline<br/>process_query()"]
+        decide["Decision layer<br/>safety, router, classifier,<br/>volatility, reranker, mismatch"]
+        search["queryagent.search<br/>search + page fetch"]
+        backends["Swappable backends<br/>embeddings, cache,<br/>summarize, llm"]
+    end
+
+    browser -- "EventSource<br/>/search_progress" --> flask
+    flask --> pipeline
+    cli --> pipeline
+    pipeline --> decide
+    pipeline --> search
+    pipeline --> backends
+
+    search --> tavily[("Tavily API")]
+    search --> pages[("Result pages")]
+    backends --> local["Local stack<br/>MiniLM, ChromaDB, distilbart"]
+    backends --> hosted["Hosted stack<br/>Gemini, Groq, Upstash Vector"]
 ```
 
-### **Vector Cache System Flow**
+There is one query flow, `pipeline.process_query()`, and it is a generator of
+`ProgressEvent` objects. The web app serialises those events as Server-Sent
+Events; the CLI prints them. Neither entry point contains query logic of its
+own.
+
+Every backend is chosen by an environment variable read in
+[`config.py`](../queryagent/config.py), so the same code runs a fully local
+stack in development and hosted APIs on Vercel.
+
+## Components
+
+| Module | Responsibility |
+|---|---|
+| [`app.py`](../app.py) | Flask routes. Streams pipeline events as SSE, exposes a JSON equivalent, cache admin endpoints and `/healthz`. Vercel loads the top-level `app` from here. |
+| [`main.py`](../main.py) | Interactive CLI over the same pipeline. A leading `!` forces a refresh. |
+| [`queryagent/pipeline.py`](../queryagent/pipeline.py) | The query flow: refusal, embedding, routing, cache lookup, search, fetch, summarise, write-back. |
+| [`queryagent/config.py`](../queryagent/config.py) | Every environment variable, with defaults that run the local stack with no keys. Nothing else reads `os.environ`. |
+| [`queryagent/safety.py`](../queryagent/safety.py) | Deterministic refusal check. Narrow by design: stands down when a query has clinical, legal, educational or news framing. |
+| [`queryagent/classifier.py`](../queryagent/classifier.py) | Logistic-regression validity gate over sentence embeddings. Prefers plain JSON coefficients, so sklearn is not needed at runtime. |
+| [`queryagent/volatility.py`](../queryagent/volatility.py) | Staleness classes, 13 regex heuristics, the TTL policy and the escalation rule. Pure functions, no dependencies. |
+| [`queryagent/embeddings.py`](../queryagent/embeddings.py) | Local MiniLM or hosted Gemini embeddings behind one interface. |
+| [`queryagent/search.py`](../queryagent/search.py) | Tavily search and the per-page content fallback chain. |
+| [`queryagent/cache/`](../queryagent/cache/) | Semantic cache with TTLs. `__init__.py` is the ChromaDB backend and the shared cache logic; `upstash.py` is the Upstash Vector REST client. |
+| [`queryagent/summarize/`](../queryagent/summarize/) | `local.py` runs distilbart with query-focused sentence selection; `hosted.py` asks the LLM chain for a JSON answer plus a `confident` flag. |
+| [`queryagent/llm/`](../queryagent/llm/) | `providers.py` (provider chain, retries, JSON repair), `budget.py` (rate-limit circuit breaker), `router.py`, `reranker.py`, `mismatch.py`, `prompts.py`, `schemas.py`. |
+| [`scripts/`](../scripts/) | `train_classifier.py`, `preflight.py` (live check of every configured backend), `cache_manager.py` (CLI cache admin), `run_tests_offline.py`. |
+| `templates/`, `static/` | Server-rendered UI: the query page (`index.html`, `app.js`) and the cache explorer (`cache.html`, `cache.js`). |
+
+## Request lifecycle
 
 ```mermaid
-graph TD
-    A[New Query] --> B[Generate Embedding]
-    B --> C[Search ChromaDB]
-    C --> D{Similarity > Threshold?}
-    D -->|Yes| E[Return Cached Result]
-    D -->|No| F[Process New Query]
-    F --> G[Generate Summary]
-    G --> H[Create Embedding]
-    H --> I[Store in ChromaDB]
-    I --> J[Return New Result]
-    
-    style A fill:#e1f5fe
-    style E fill:#c8e6c9
-    style J fill:#c8e6c9
+flowchart TD
+    Q["query"] --> S{"safety.check()<br/>regex"}
+    S -- refused --> REF[["refused<br/>nothing embedded or stored"]]
+    S -- allowed --> EMB["embed once<br/>reused by classifier, lookup, write"]
+    EMB --> RT["router.route()"]
+    RT -- refused --> REF
+    RT -- invalid --> ERR[["error"]]
+    RT -- "valid: volatility + TTL" --> FR{"force refresh?"}
+    FR -- yes --> SRCH
+    FR -- no --> RTQ{"realtime?"}
+    RTQ -- yes --> RW{"near-exact entry, similarity >= 0.98,<br/>inside its short TTL?"}
+    RW -- yes --> HIT[["complete: from cache"]]
+    RW -- no --> SRCH
+    RTQ -- no --> CAND["top-5 candidates above floor<br/>expired entries dropped"]
+    CAND --> RR["reranker.verify()"]
+    RR -- accept --> HIT
+    RR -- "reject / no candidates" --> SRCH["search (Tavily)"]
+    SRCH --> FETCH["fetch pages in parallel"]
+    FETCH --> SUM["summarise"]
+    SUM --> ANS{"did the pages<br/>answer it?"}
+    ANS -- yes --> WRITE["write to cache with TTL"] --> DONE[["complete: fresh answer"]]
+    ANS -- no --> DONE
 ```
 
-## 🔬 Component Deep Dive
+Each stage is described below in the order it runs.
 
-### **1. Query Classification Agent**
+### 1. Refusal
 
-```python
-# Architecture Decision: ML-based validation
-def classify_query(query: str) -> str:
-    embedding = model.encode([query])      # Semantic representation
-    prediction = clf.predict([embedding])  # ML classification
-    return "valid" if prediction == 1 else "invalid"
-```
+`safety.check()` runs first, before anything is embedded, so a refused query
+leaves no trace in the embedder or the vector store and costs nothing.
+Self-harm queries get a helpline message rather than a flat refusal. Anything
+the regex does not settle is judged again by the router's LLM call (stage 3),
+which returns a refusal verdict in the same call it already makes.
 
-**Engineering Choices**:
-- **Sentence Transformers**: Better semantic understanding than TF-IDF
-- **Pre-trained + Fine-tuned**: Leverage existing knowledge + domain adaptation
-- **Embedding-based**: Captures semantic similarity, not just keywords
+### 2. Embedding
 
-### **2. Vector Cache System**
+The query is embedded once. The vector is passed to the classifier, the cache
+lookup and the cache write, so a cold query costs one embedding however many
+stages use it. If the embedder is unavailable the pipeline carries on with
+`None` and each consumer degrades on its own (see
+[Degradation](#degradation)).
 
-```python
-# Architecture Decision: ChromaDB with cosine similarity
-class ChromaDBCache:
-    def __init__(self):
-        self.client = chromadb.PersistentClient(path="./chroma_db")
-        self.collection = self.client.get_or_create_collection(
-            name="query_cache",
-            metadata={"hnsw:space": "cosine"}  # Cosine similarity
-        )
-```
+### 3. Routing
 
-**Engineering Choices**:
-- **HNSW Algorithm**: Hierarchical Navigable Small World for fast ANN search
-- **Cosine Similarity**: Better for text embeddings than Euclidean distance
-- **Persistent Storage**: Data survives application restarts
+[`router.route()`](../queryagent/llm/router.py) decides validity, refusal and
+volatility. Cheap checks run first, and each early exit is an LLM call not
+spent:
 
-### **3. Web Scraping Pipeline**
+| Step | Check | Settles | LLM calls |
+|---|---|---|---|
+| 1 | Cheap gates | Length outside 3–400 characters, or no letters: invalid | 0 |
+| 2 | Safety regex | Refusal. Repeated here so the router is safe when called on its own | 0 |
+| 3 | Memo | Same normalised query routed in the last hour (in-process, 512 entries) | 0 |
+| 4 | Classifier gate | `p(valid) < 0.05`: invalid | 0 |
+| 5 | Volatility regex | A realtime match (live score, stock price, weather) settles the verdict | 0 |
+| 6 | LLM router | Validity, refusal, intent, volatility, TTL hint, rewritten search query, news/general topic | 1 |
 
-```python
-# Architecture Decision: Parallel processing with rate limiting
-def scrape_multiple_pages(urls):
-    contents = []
-    for url in urls[:5]:  # Limit to top 5 results
-        content = scrape_page(url)
-        if content:
-            contents.append(content[:5000])  # Limit content size
-        time.sleep(1)  # Rate limiting
-    return contents
-```
+Two rules apply to the LLM's answer:
 
-**Engineering Choices**:
-- **Rate Limiting**: Prevent being blocked by websites
-- **Content Limiting**: Control memory usage and processing time
-- **Error Handling**: Graceful degradation when scraping fails
+- **Escalation.** The regex result from step 5 is a floor. The model may raise
+  volatility but never lower it, so a model that calls "live cricket score"
+  `static` is overridden.
+- **TTL clamping.** The model's TTL hint is advisory and is clamped into the
+  band for its class:
 
-### **4. Real-time Progress System**
+| Class | Default TTL | Band | Example |
+|---|---|---|---|
+| `static` | 180 days | 7–365 days | what is photosynthesis |
+| `slow` | 14 days | 1–60 days | best laptops for programming |
+| `dynamic` | 6 hours | 15 min–1 day | latest AI news |
+| `realtime` | 90 seconds | 0–5 min | live cricket score |
 
-```python
-# Architecture Decision: Server-Sent Events for progress updates
-def generate_progress():
-    yield f"data: {json.dumps({'stage': 'validating', 'progress': 5})}\n\n"
-    yield f"data: {json.dumps({'stage': 'searching', 'progress': 25})}\n\n"
-    yield f"data: {json.dumps({'stage': 'scraping', 'progress': 55})}\n\n"
-    yield f"data: {json.dumps({'stage': 'summarizing', 'progress': 85})}\n\n"
-```
+The router also picks Tavily's `news` or `general` topic, defaulting to `news`
+for dynamic and realtime queries, and realtime searches are limited to the
+last day.
 
-**Engineering Choices**:
-- **Progressive Updates**: User sees immediate feedback
-- **Structured Data**: JSON format for easy parsing
-- **Stage-based Progress**: Clear indication of current operation
+A verdict reached without the LLM (no key, quota exhausted) uses the regex
+class or the default `slow`, is marked `degraded`, and is not memoised, so it
+is not reused after the LLM comes back.
 
-## 🎯 Data Flow Architecture
+### 4. Cache lookup
 
-### **Request Processing Flow**
+A **realtime** query never reuses another query's answer. It looks only for a
+near-exact re-ask (one candidate, similarity at least 0.98) still inside its
+TTL, 90 seconds by default. That window absorbs double-clicks and
+`EventSource` reconnects without serving anything meaningfully stale.
 
-```
-┌─────────────────────────────────────────────────────────────────┐
-│                      REQUEST PROCESSING                        │
-├─────────────────────────────────────────────────────────────────┤
-│                                                                 │
-│  1. User Input                                                  │
-│     │                                                           │
-│     ▼                                                           │
-│  2. Query Validation (ML Classifier)                           │
-│     │                                                           │
-│     ▼                                                           │
-│  3. Vector Cache Lookup                                         │
-│     │                                                           │
-│     ▼                                                           │
-│  4. Web Search (if cache miss)                                 │
-│     │                                                           │
-│     ▼                                                           │
-│  5. Content Scraping                                            │
-│     │                                                           │
-│     ▼                                                           │
-│  6. Text Summarization                                          │
-│     │                                                           │
-│     ▼                                                           │
-│  7. Cache Storage                                               │
-│     │                                                           │
-│     ▼                                                           │
-│  8. Response Generation                                         │
-│                                                                 │
-└─────────────────────────────────────────────────────────────────┘
-```
+Every **other** query retrieves up to five candidates above the retrieval
+floor. Retrieval over-fetches (`max(3k, 15)` rows) and drops expired entries
+in Python rather than in a store-side filter, so expired and legacy entries
+can be counted, logged and migrated. The survivors go to the reranker.
 
-### **Vector Similarity Search Flow**
+### 5. Verification
 
-```
-┌─────────────────────────────────────────────────────────────────┐
-│                   VECTOR SIMILARITY SEARCH                     │
-├─────────────────────────────────────────────────────────────────┤
-│                                                                 │
-│  Query: "What is machine learning?"                             │
-│     │                                                           │
-│     ▼                                                           │
-│  Embedding Generation                                           │
-│  [0.1, 0.3, -0.2, 0.8, ...]                                   │
-│     │                                                           │
-│     ▼                                                           │
-│  ChromaDB Search                                                │
-│  ┌─────────────────────────────────────────────────────────────┤
-│  │ Stored Embeddings:                                          │
-│  │ • "ML basics" → [0.1, 0.3, -0.1, 0.7, ...] (sim: 0.89)   │
-│  │ • "Python tutorial" → [0.5, -0.1, 0.3, 0.2, ...] (sim: 0.34) │
-│  │ • "AI overview" → [0.2, 0.4, -0.3, 0.9, ...] (sim: 0.78)  │
-│  └─────────────────────────────────────────────────────────────┤
-│     │                                                           │
-│     ▼                                                           │
-│  Best Match: "ML basics" (similarity: 0.89 > threshold: 0.75)  │
-│     │                                                           │
-│     ▼                                                           │
-│  Return Cached Summary                                          │
-│                                                                 │
-└─────────────────────────────────────────────────────────────────┘
-```
+[`reranker.verify()`](../queryagent/llm/reranker.py) decides whether a
+candidate genuinely answers the new question. Similarity alone cannot:
+"is coffee good for health" and "is coffee bad for health" are 0.954 apart on
+MiniLM.
 
-## 📈 Performance Optimizations
+| Condition | Decision | LLM calls |
+|---|---|---|
+| No fresh candidate above the floor | Miss | 0 |
+| Top candidate has a polarity or direction conflict ([`mismatch.py`](../queryagent/llm/mismatch.py)) | Reject | 0 |
+| Top similarity at or above auto-accept, and no conflict of any kind | Accept | 0 |
+| Anything else, LLM reachable | The model picks a candidate or none; accepted only at confidence 0.70 or higher | 1 |
+| Anything else, no LLM | Reject if the guard found a conflict, else accept at or above the legacy threshold | 0 |
 
-### **1. Caching Strategy**
-- **Vector-based similarity**: Finds related queries, not just exact matches
-- **Threshold tuning**: 0.75 similarity threshold for optimal cache hit rate
-- **Embedding reuse**: Same model for cache and classification
+Quantity conflicts ("under 50000" vs "under 100000", "2024" vs "2025") stop
+auto-accept but are left to the model, which handles them correctly. Polarity
+and direction are decided locally because the model was measured
+rationalising them away. An out-of-range index from the model counts as a
+miss.
 
-### **2. Memory Management**
-- **Content limiting**: Max 5000 characters per scraped page
-- **Lazy loading**: ChromaDB loads data on-demand
-- **Garbage collection**: Automatic cleanup of temporary variables
+Thresholds depend on the embedder, because cosine ranges differ sharply
+between the two models:
 
-### **3. Network Optimization**
-- **Rate limiting**: 1-second delays between requests
-- **Top-N results**: Process only top 5 search results
-- **Timeout handling**: Prevent hanging on slow websites
+| | Local (MiniLM, 384d) | Production (Gemini, 768d) | Override |
+|---|---|---|---|
+| Retrieval floor | 0.60 | 0.80 | `CANDIDATE_FLOOR` |
+| Auto-accept | 0.93 | 0.995 | `AUTO_ACCEPT_SIM` |
+| No-LLM fallback | 0.75 | 0.93 | `LEGACY_SIM_THRESHOLD` |
 
-## 🔄 System Integration Points
+The lookup returns an audit trail (candidates, similarities, verifier decision
+and reason) rather than a bare hit or miss, and the UI shows it.
 
-### **Component Interactions**
+### 6. Search and fetch
 
-```
-┌─────────────────┐    ┌─────────────────┐    ┌─────────────────┐
-│   Flask App     │    │   CLI App       │    │  Cache Manager  │
-│   (app.py)      │    │  (main.py)      │    │ (cache_mgr.py)  │
-└─────────────────┘    └─────────────────┘    └─────────────────┘
-         │                       │                       │
-         └───────────────┬───────────────┬───────────────┘
-                         │               │
-                         ▼               ▼
-                ┌─────────────────────────────────────────┐
-                │         SHARED COMPONENTS                │
-                │                                         │
-                │  ┌─────────────┐  ┌─────────────┐      │
-                │  │   Agent     │  │   Cache     │      │
-                │  │ (agent.py)  │  │(cache_db.py)│      │
-                │  └─────────────┘  └─────────────┘      │
-                │                                         │
-                │  ┌─────────────┐  ┌─────────────┐      │
-                │  │ Web Search  │  │ Summarizer  │      │
-                │  │(web_search) │  │(summarizer) │      │
-                │  └─────────────┘  └─────────────┘      │
-                └─────────────────────────────────────────┘
-```
+[`search.search()`](../queryagent/search.py) calls Tavily with the router's
+rewritten query, topic and time range, asking for up to five results with
+`raw_content` included. Pages are then fetched concurrently, each walking a
+fallback chain until one step yields at least 200 characters:
 
-## 🛠️ Technology Stack Decisions
+1. `requests` + BeautifulSoup, with navigation, ads and comment blocks stripped
+2. Playwright, if `ENABLE_PLAYWRIGHT` is set (local only; cannot run on serverless)
+3. Tavily's `raw_content` from the search response, which costs nothing extra
+4. Whichever of the above, or the search snippet, is longest
 
-### **Backend Technologies**
-- **Python**: Excellent ML/AI ecosystem
-- **Flask**: Lightweight, flexible web framework
-- **ChromaDB**: Purpose-built vector database
-- **Sentence Transformers**: State-of-the-art text embeddings
+### 7. Summarise and write back
 
-### **ML/AI Components**
-- **Scikit-learn**: Reliable classification models
-- **Transformers**: Modern NLP capabilities
-- **Vector Search**: Semantic similarity matching
+The summariser is chosen by `SUMMARIZER`, and each backend falls back to the
+other when it is unavailable and the other is installed:
 
-### **Web Technologies**
-- **Server-Sent Events**: Real-time updates
-- **JSON API**: Structured data exchange
-- **REST endpoints**: Standard web API design
+- `llm`: the hosted summariser sends up to 30,000 characters of page extracts
+  and gets back an answer plus a `confident` flag.
+- `local`: distilbart cannot be instructed, so `local.py` applies the query by
+  selecting which sentences reach the model.
 
-## 🎯 Key Architectural Benefits
+If the hosted summariser reports that the pages did not answer the question,
+the answer is shown but **not cached**. It describes a failed fetch, and a
+retry may find better sources. Otherwise the answer is upserted with the
+router's volatility and TTL. Re-asking an identical question overwrites its
+existing row rather than adding a duplicate.
 
-### **1. Scalability**
-- Vector database handles millions of queries
-- Stateless design enables horizontal scaling
-- Modular components for independent scaling
+### LLM calls per query
 
-### **2. Maintainability**
-- Clear separation of concerns
-- Shared components reduce code duplication
-- Comprehensive error handling and logging
+| Call | When | Max per query |
+|---|---|---|
+| Router | Not settled by gates, safety, memo, classifier or realtime regex | 1 |
+| Reranker | Fresh candidates exist in the uncertain similarity band | 1 |
+| Summariser | Cache miss with `SUMMARIZER=llm` | 1 |
 
-### **3. Performance**
-- Intelligent caching reduces API calls
-- Parallel processing where possible
-- Optimized algorithms (HNSW, cosine similarity)
+The decision layer spends at most two calls. Gibberish, refusals, regex
+realtime queries, repeats within the hour, near-identical cache hits and
+polarity or direction conflicts spend none. `tests/test_quota_guard.py`
+asserts these counts.
 
-### **4. User Experience**
-- Real-time progress updates
-- Fast cache retrieval
-- Multiple interface options
+## Progress events
 
-## 🔮 Future Extensibility
+`process_query()` yields `ProgressEvent(stage, message, progress, data)`. The
+web app sends each one as an SSE `data:` line; the CLI prints it.
 
-### **Planned Enhancements**
-1. **Multi-model Support**: Different embeddings for different domains
-2. **Advanced Filtering**: Metadata-based cache filtering
-3. **Distributed Caching**: Redis integration for multi-instance deployments
-4. **API Rate Limiting**: User-based quotas and throttling
-5. **Analytics Dashboard**: Usage statistics and performance metrics
+| Stage | Progress | Meaning | Notable payload |
+|---|---|---|---|
+| `validating` | 5 | Pipeline started | |
+| `refused` | 0 | Declined. Terminal | `refused`, `refuse_category`, `verdict` |
+| `error` | 0 | Invalid query, or search, fetch or summarisation failed. Terminal | `verdict` when invalid |
+| `classified` | 12 | Router verdict | `verdict` |
+| `cache` | 15 / 18 | Lookup starting, or bypassed by force refresh | `cache` when bypassed |
+| `cache_miss` | 18 | No usable entry, with the reason | `cache` audit trail |
+| `searching` | 25 | Calling Tavily | |
+| `found` | 35 | Result count | |
+| `scraping` | 45 | Fetching pages | |
+| `read` | 70 | Pages fetched | `sources` with `url`, `title`, `via` |
+| `summarizing` | 80 | Summarising | |
+| `caching` | 95 | Storing, or saying why not | |
+| `complete` | 100 | Answer ready. Terminal | `summary`, `is_cached`, `sources`, `verdict`, `cache`; `similarity` on a hit; `cached_as`, `answered` on a fresh answer |
 
-This architecture provides a solid foundation for a production-ready web search agent with intelligent caching and real-time user interaction capabilities.
+`pipeline.run()` drains the same generator into one result for the JSON
+endpoint.
+
+## HTTP interface
+
+| Route | Method | Purpose |
+|---|---|---|
+| `/` | GET | Query page |
+| `/cache` | GET | Cache explorer page |
+| `/search_progress?query=&refresh=` | GET | Pipeline as an SSE stream |
+| `/search` | POST | Same pipeline, one JSON response. 403 for a refusal, 400 for an error |
+| `/cache-stats` | GET | Totals, fresh and expired counts, legacy entries, counts by volatility, average age, backend |
+| `/cache-view` | GET | All entries |
+| `/cache-search?q=` | GET | Entries matching a term |
+| `/cache-delete-item` | POST | Delete by `id` |
+| `/cache-delete-query` | POST | Delete by `query` text |
+| `/cache-purge` | POST | Delete expired entries |
+| `/cache-clear` | POST | Delete everything |
+| `/healthz` | GET | Whether each backend can run, with a `problems` list naming what to fix |
+
+No route is authenticated, including the admin endpoints. This is a demo
+deployment, not a multi-tenant service.
+
+The query page keeps recent queries in `localStorage` and calls `/healthz` on
+load to warn when search is unconfigured or no LLM key is set.
+
+## Backend stacks
+
+| Concern | Selector | Local (default) | Production (Vercel) |
+|---|---|---|---|
+| LLM | `LLM_PROVIDER` | `none`: heuristics only | `chain`: Gemini, then Groq |
+| Embeddings | `EMBED_PROVIDER` | `local`: all-MiniLM-L6-v2, 384d | `gemini`: gemini-embedding-001 truncated to 768d and L2-renormalised |
+| Vector store | `VECTOR_STORE` | `chroma`: on-disk at `./chroma_db`, HNSW cosine | `upstash`: Upstash Vector over REST, 768d cosine index |
+| Summariser | `SUMMARIZER` | `local`: distilbart-cnn-12-6 | `llm`: the provider chain |
+| Search | | Tavily | Tavily |
+| Validity classifier | Follows embedding dimension | `classifier-384.json` | Disabled: no 768d artifact is committed, so the router decides validity |
+| Install | | `requirements.txt` + `requirements-local.txt`, about 1.3 GB | `requirements.txt` only: four packages |
+
+The production stack is a requirement, not a preference. Vercel's Python
+bundle limit is 500 MB and torch alone is 547 MB, and serverless has no
+writable disk for ChromaDB. `vercel.json` sets a 120-second function limit and
+excludes the local-stack files from the bundle.
+
+The two embedders produce vectors of different dimensions, so the stacks
+cannot share an index. Local development uses ChromaDB; production uses its
+own Upstash index.
+
+Backend selection happens at first use:
+
+- `cache.get_cache()` builds an `UpstashCache` or a `ChromaDBCache`.
+  `UpstashCache` subclasses the Chroma backend and replaces only the
+  storage operations, so TTL policy, metadata normalisation, backfill and
+  stats are shared.
+- `chromadb` and the local model packages are imported lazily, inside the
+  classes that need them, so the production bundle never imports them. CI
+  checks this by importing every module the deployed function loads with only
+  `requirements.txt` installed.
+
+### LLM provider chain
+
+Everything in the decision layer and the hosted summariser goes through
+[`providers.call_json()`](../queryagent/llm/providers.py), which **never
+raises**. It returns `(None, meta)` when no provider can answer, so each
+caller has exactly one degraded branch.
+
+- Providers are tried in chain order, and unconfigured ones are dropped.
+  `fake` replays recorded responses for tests; `none` gives an empty chain.
+- A 429 opens a per-provider circuit breaker until `Retry-After` elapses (60
+  seconds by default) and moves on to the next provider. The breaker reacts
+  to the provider's own 429s rather than predicting them, because every cold
+  serverless container would start with a full predictive bucket.
+- A timeout or 5xx is retried once with jitter. Malformed JSON is repaired
+  locally (code fences stripped, first balanced `{...}` taken). If repair
+  fails, the chain moves to the next provider rather than asking the same one
+  again.
+- Providers are plain `requests` POSTs with no vendor SDKs, which keeps the
+  bundle and cold start small.
+
+## Cache data model
+
+Each entry is the query text, its embedding, and this metadata (schema 2):
+
+| Field | Type | Meaning |
+|---|---|---|
+| `summary` | str | The cached answer |
+| `canonical_query` | str | Query text |
+| `volatility` | str | `static`, `slow`, `dynamic`, `realtime`, or `unknown` for legacy entries |
+| `created_at`, `expires_at` | int | Epoch seconds, UTC |
+| `ttl_seconds` | int | TTL resolved by the volatility policy |
+| `source_urls` | str | JSON-encoded list, because Chroma metadata cannot hold lists |
+| `router_source` | str | How volatility was decided (`llm`, `heuristic:<rule>`, `backfill:<rule>`, ...) |
+| `schema_version` | int | `2` |
+| `hit_count`, `last_hit_at` | int | Maintained on ChromaDB only. Upstash has no metadata-only update, so counting a hit would cost an embedding and an upsert |
+
+The schema follows Chroma's stricter rules (no `None`, no lists) so that one
+shape serves both backends. On Upstash the query text is stored inside the
+metadata as `_document`.
+
+Entries written before TTLs existed are upgraded in place when a lookup
+touches them, using the regex heuristics only, so migration never spends an
+LLM call. Their age is unknowable, so they share a migration timestamp and
+stop being served within a 7-day grace window. Expired entries are never
+served, but they stay in the store until `/cache-purge` (the explorer's purge
+button) removes them.
+
+## Degradation
+
+Only Tavily is required. Every other dependency has a fallback, and the
+fallback is the behaviour the app had before that layer existed.
+
+| Missing or failing | Effect |
+|---|---|
+| No LLM key, or every provider rate-limited | Router uses the regex class or `slow`. Reranker uses the mismatch guard plus the legacy threshold. Summariser falls back to the local model if installed |
+| Embedder unavailable | Classifier returns "unknown" and the router decides validity. Lookup returns no candidates; the answer is produced but not cached |
+| No classifier artifact, or one for the wrong dimension | Gate disabled, logged once. The router decides validity |
+| `chromadb` not installed with `VECTOR_STORE=chroma` | `CacheUnavailable` with a message naming the variables to set, surfaced as an SSE error and in `/healthz` |
+| Tavily key missing, rejected or out of credits | `SearchError`, surfaced as an `error` event naming the cause |
+| A page cannot be scraped | Next step in the content fallback chain |
+| Summariser says the pages did not answer | Answer shown, not cached |
+
+`scripts/preflight.py` makes a live call to every configured backend before a
+deploy (`--prod` checks the production selectors), because the failures that
+matter, such as a retired model id or an index created with the wrong
+dimension, do not show up in a config file.
+
+## Process state
+
+All runtime state outside the vector store is in-process and is lost on
+restart:
+
+- the router memo (1 hour, 512 entries)
+- LLM circuit breakers and call counters
+- the shared embedder, classifier and cache client, each built on first use
+  under a lock
+
+On serverless, every cold container starts with this state empty. That is
+acceptable because each piece is an optimisation, never a source of truth.
+
+## Testing
+
+The suite makes no network calls. Autouse fixtures in `tests/conftest.py`
+disable the LLM and stub the embedder, `HF_HUB_OFFLINE` stops Hugging Face
+update checks, and the classifier loads from JSON, so the suite needs none of
+the local model stack.
+
+CI ([`.github/workflows/tests.yml`](../.github/workflows/tests.yml)) runs
+three jobs on every push to `main` and every pull request:
+
+1. the suite on Python 3.12 and 3.13
+2. the suite again under `scripts/run_tests_offline.py`, which blocks every
+   non-loopback socket and fails if anything tried to connect
+3. an import of every module the deployed function loads, with only the
+   production dependencies installed
+
+See [PROJECT_GUIDE.md §10](PROJECT_GUIDE.md#10-testing) for the per-file
+breakdown.
