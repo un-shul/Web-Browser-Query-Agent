@@ -46,11 +46,12 @@ threshold when no LLM is reachable, so the app never hard-depends on an API key.
 ```
 query
   │
+  ├─ refusal: queries the agent will not answer           local, instant
   ├─ cheap gates (length, charset)                        no model
-  ├─ logistic regression over MiniLM embeddings           local, instant
   ├─ memo: seen this query in the last hour?              local, instant
+  ├─ logistic regression over MiniLM embeddings           local, instant
   ├─ regex volatility heuristics                          local, instant
-  ├─ router: validity + volatility + TTL                  1 LLM call, skippable
+  ├─ router: validity + refusal + volatility + TTL        1 LLM call, skippable
   │
   ├─ semantic cache: top-5 candidates, TTL-filtered       vector store
   ├─ mismatch guard: polarity / direction / quantity      local, instant
@@ -67,6 +68,7 @@ free.
 | query class | LLM calls |
 |---|---|
 | gibberish, commands, navigation | 0 |
+| refused by the regex check | 0 |
 | realtime by regex (*live score*, *stock price*) | 0 |
 | repeat within the hour | 0 |
 | near-identical cache hit | 0 |
@@ -74,13 +76,16 @@ free.
 | cold informational query | 1 |
 | cold query with mid-similarity candidates | 2 |
 
-Two is the ceiling. Against Groq's ~14,400 requests/day that is still 7,000+
-queries, so the free tier is not the binding constraint. See `docs/` for the
-full decision flow.
+Two is the ceiling for these decisions. With `SUMMARIZER=llm`, as in
+production, a cache miss spends one more call writing the summary, so the
+worst case is three. Against Groq's ~14,400 requests/day that is still 4,800
+worst-case queries, so the free tier is not the binding constraint.
+[docs/architecture.md](docs/architecture.md) has the full decision flow.
 
-**Nothing hard-depends on an LLM.** Delete the `llm_gateway/` package and the
-app still runs on the classifier, the regex heuristics and a fixed similarity
-threshold — which is exactly how it behaved before these layers existed.
+**Nothing hard-depends on an LLM.** With `LLM_PROVIDER=none`, or no key at
+all, the app still runs on the classifier, the regex heuristics and a fixed
+similarity threshold — which is exactly how it behaved before these layers
+existed.
 
 > **[docs/PROJECT_GUIDE.md](docs/PROJECT_GUIDE.md)** is the full reference:
 > a plain-language explanation, every measurement behind a threshold, the
@@ -97,6 +102,7 @@ main.py                 CLI
 queryagent/
   config.py             every environment variable, read in one place
   pipeline.py           the one query flow, shared by both entry points
+  safety.py             refusal check, run before anything is embedded
   classifier.py         logistic-regression validity gate
   embeddings.py         local MiniLM or hosted Gemini, behind one interface
   volatility.py         staleness classes and the TTL policy (pure functions)
@@ -105,10 +111,12 @@ queryagent/
   summarize/            local.py is distilbart, hosted.py is an LLM
   llm/                  provider chain, router, verifier, mismatch guard
 
-scripts/                train_classifier.py, preflight.py, cache_manager.py
+scripts/                train_classifier.py, preflight.py, cache_manager.py,
+                        run_tests_offline.py
 data/                   datasets and the committed classifier artifact
 templates/  static/     server-rendered UI
-tests/                  383 tests, no network
+tests/                  448 tests, no network
+docs/                   architecture.md (how it works), PROJECT_GUIDE.md (why)
 ```
 
 ## Setup
@@ -133,9 +141,12 @@ Train the validity classifier (downloads ~90MB on first run):
 python scripts/train_classifier.py
 ```
 
-This writes `classifier.json` (the artifact the app actually loads),
-`classifier.pkl`, and `embedding_model/`. Only `classifier.json` is required,
-and it is committed — so you can skip this step unless you want to retrain.
+This writes `data/classifier-384.json` (the artifact the app actually loads),
+`data/classifier.pkl`, and `embedding_model/`. Only the JSON artifact is
+required, and it is committed — so you can skip this step unless you want to
+retrain. `--provider gemini` trains the 768-dimension artifact for the
+production embedder instead; that one is not committed, so production runs
+without this gate.
 
 Run it:
 
@@ -289,7 +300,7 @@ CI runs three jobs on every push: the suite on Python 3.12 and 3.13, the
 suite again with every non-loopback socket blocked, and an import of every
 module the deployed function loads using only the production dependencies.
 
-383 tests, and the suite makes **no network calls** — verified by running it
+448 tests, and the suite makes **no network calls** — verified by running it
 with every non-loopback socket blocked, not by assumption. An autouse fixture
 disables the LLM, a stub embedder avoids downloading MiniLM, and
 `HF_HUB_OFFLINE` stops huggingface_hub checking for model updates.

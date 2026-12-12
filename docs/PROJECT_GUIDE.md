@@ -92,16 +92,18 @@ confirm a borderline match really answers the new question.
 
 ### The flow, in words
 
-1. Is this even a question? (too short, no letters, gibberish → reject, free)
-2. Have I answered this exact thing in the last hour? (→ reuse, free)
-3. Does it look time-sensitive by pattern? ("live score", "stock price" →
+1. Should I answer this at all? (a request for explicit material, weapons
+   instructions or self-harm methods → decline and store nothing, free)
+2. Is this even a question? (too short, no letters, gibberish → reject, free)
+3. Have I answered this exact thing in the last hour? (→ reuse, free)
+4. Does it look time-sensitive by pattern? ("live score", "stock price" →
    mark realtime, free)
-4. Otherwise ask an LLM: is this valid, and how fast does the answer go stale?
-   (one API call)
-5. Look in the cache for similar questions, ignoring expired entries.
-6. Is the best match obviously the same question, obviously a known trap, or
+5. Otherwise ask an LLM: is this valid, should it be declined, and how fast
+   does the answer go stale? (one API call)
+6. Look in the cache for similar questions, ignoring expired entries.
+7. Is the best match obviously the same question, obviously a known trap, or
    borderline? Only borderline costs an LLM call to verify.
-7. On a miss: search the web, fetch the pages, summarise, store the answer with
+8. On a miss: search the web, fetch the pages, summarise, store the answer with
    its TTL.
 
 ---
@@ -116,7 +118,8 @@ confirm a borderline match really answers the new question.
 | **Semantic cache** | Cache keyed on meaning rather than exact text. |
 | **TTL** | Time to live. How long a cached answer stays valid. |
 | **Volatility** | This project's term for how fast an answer goes stale: static / slow / dynamic / realtime. |
-| **Router** | The step that decides validity and volatility for a query. |
+| **Router** | The step that decides validity, refusal and volatility for a query. |
+| **Refusal** | Declining a query the agent should not answer. Unlike an invalid query, it is understood, and nothing about it is searched or stored. |
 | **Reranker / verifier** | The step that decides whether a retrieved cache candidate genuinely answers the new question. |
 | **Top-k** | Retrieving the k nearest candidates rather than only the single nearest. k = 5 here. |
 | **Logistic regression** | A simple linear classifier. Used here as a cheap first filter for unusable queries. |
@@ -171,6 +174,7 @@ main.py                 CLI. Same pipeline, printed instead of streamed.
 queryagent/
   config.py             Every environment variable, read in one place.
   pipeline.py           The one query flow, yielding progress events.
+  safety.py             Deterministic refusal check. Runs before embedding.
   classifier.py         Logistic-regression validity gate.
   embeddings.py         Local MiniLM or hosted Gemini, behind one interface.
   volatility.py         Staleness classes and the TTL policy. Pure functions.
@@ -194,15 +198,20 @@ scripts/                train_classifier, preflight, cache_manager,
                         run_tests_offline
 data/                   Datasets and the committed classifier artifact.
 templates/  static/     Server-rendered UI.
-tests/                  386 tests, no network.
+tests/                  448 tests, no network.
 ```
+
+[architecture.md](architecture.md) has the same layout as a table, plus
+diagrams of the request flow, the progress-event contract and the HTTP
+routes.
 
 ### The decision flow, precisely
 
 Each step's cost in LLM calls is marked. Every early exit is a call not spent.
 
 ```
-STEP 0  Cheap gates                                        [0 calls]
+STEP 0  Refusal and cheap gates                            [0 calls]
+        safety.py's narrow regex -> refused (see Refusal below).
         length < 3 or > 400, or no alphabetic character -> invalid.
         No model, no embedding, no network.
 
@@ -220,8 +229,8 @@ STEP 3  Regex volatility heuristics                        [0 calls]
         are common and now cost nothing.
 
 STEP 4  Router                                             [1 call]
-        One call decides validity AND volatility. Splitting them would
-        double the spend for no extra information.
+        One call decides validity, refusal AND volatility. Splitting them
+        would multiply the spend for no extra information.
         The regex result is kept as an escalation floor: the model may
         raise volatility but never lower it below what a pattern matched.
 
@@ -590,6 +599,7 @@ Everything runs at **$0/month**. No credit card at any step.
 | Query class | LLM calls |
 |---|---:|
 | Gibberish, commands, navigation | 0 |
+| Refused by the regex check | 0 |
 | Realtime matched by regex | 0 |
 | Repeat within the hour | 0 |
 | Near-identical cache hit | 0 |
@@ -599,11 +609,16 @@ Everything runs at **$0/month**. No credit card at any step.
 
 **Measured on a realistic 16-query mix: 11 calls, 0.69 per query.**
 
+These count the decision layer: the router and the verifier. In production
+(`SUMMARIZER=llm`) a cache miss also spends **one summarisation call**, which
+`test_quota_guard.py` does not count.
+
 Be precise about this: **one call is the normal case.** Zero happens only for
-regex-matched realtime queries, repeats within the hour, and rejected input.
-The design goal was a *ceiling* of two, not a typical of zero. Against Groq's
-~14,400/day the ceiling allows 7,000+ queries, so the budget is not the binding
-constraint — Gemini's 15 requests/minute is.
+regex-matched realtime queries, repeats within the hour, regex refusals, and
+rejected input. The design goal was a *ceiling* of two decision calls, not a
+typical of zero. Counting the summary, the worst case is three calls, and
+against Groq's ~14,400/day that still allows 4,800 queries, so the daily budget
+is not the binding constraint — Gemini's 15 requests/minute is.
 
 Gemini's free tier means **Google may use prompts to improve their models**.
 Fine for a portfolio project; worth knowing.
@@ -673,18 +688,19 @@ this project started with had been withdrawn by the time it deployed.
 
 ## 10. Testing
 
-**386 tests. No network calls.** Verified by blocking every non-loopback socket
+**448 tests. No network calls.** Verified by blocking every non-loopback socket
 and confirming the suite still passes — not by assumption.
 
 | File | Tests | Covers |
 |---|---:|---|
 | `test_volatility_policy.py` | 109 | Classification, TTL clamping, escalation as a property |
+| `test_pipeline.py` | 58 | Flow, the realtime guarantee, refusals, error paths |
 | `test_cache_ttl.py` | 46 | Freshness, retrieval, legacy migration, admin |
-| `test_pipeline.py` | 45 | Flow, the realtime guarantee, error paths |
+| `test_safety.py` | 45 | Refusal categories, and the legitimate queries that must pass |
 | `test_summarizer.py` | 39 | Cleaning, query-aware selection, chunking |
 | `test_llm_gateway.py` | 38 | Provider chain, 429s, JSON repair, degradation |
 | `test_mismatch.py` | 34 | Polarity, direction, quantity detection |
-| `test_web.py` | 29 | Routes, SSE framing, cache admin |
+| `test_web.py` | 33 | Routes, SSE framing, refusal status codes, cache admin |
 | `test_quota_guard.py` | 20 | **Exact LLM call counts per query class** |
 | `test_upstash_cache.py` | 14 | The hosted backend against a faithful stub |
 | `test_production_bundle.py` | 12 | Every deployed module imports without the local stack |
@@ -898,14 +914,14 @@ generalisation.
 
 | | |
 |---|---|
-| Source lines | ~4,900 |
-| Test lines | ~2,400 |
-| Tests | 386, no network |
+| Source lines | ~5,200 |
+| Test lines | ~2,600 |
+| Tests | 448, no network |
 | Commits in this work | 22 |
 | Production dependencies | 4 packages (~25 MB) |
 | Local dependencies | 9 packages (~1.3 GB) |
 | Torch alone | 547 MB, vs Vercel's 500 MB limit |
-| LLM calls per query | 0.69 measured, 1 typical, 2 ceiling |
+| LLM calls per query | 0.69 measured, 1 typical, 2 ceiling (decision layer; +1 summary on a production miss) |
 | Verification benchmark | 11/11 correct, 4 LLM calls |
 | Cold query / cache hit | 14.4 s / 5.6 s |
 | Volatility heuristic rules | 13 (6 realtime, 3 dynamic, 2 slow, 2 static) |
@@ -917,9 +933,10 @@ Three figures to be careful with:
 - **99.5% classifier accuracy** — on a synthetic templated dataset. Always
   qualify it.
 - **"0 LLM calls in most cases"** — false. One is typical. Zero is for
-  regex-matched realtime, repeats, and rejected input.
-- **Cache saving** — not LLM calls (the router runs either way) but the search,
-  five page fetches, and the summarisation: 14.4 s → 5.6 s.
+  regex-matched realtime, repeats, regex refusals, and rejected input.
+- **Cache saving** — mostly not LLM calls (the router runs either way) but the
+  search, five page fetches, and the summarisation (one LLM call in
+  production): 14.4 s → 5.6 s.
 
 ---
 
@@ -939,7 +956,7 @@ python scripts/preflight.py --prod        # check the hosted stack instead
 
 # Tests
 pip install -r requirements-test.txt
-pytest                                    # 386 tests
+pytest                                    # 448 tests
 python scripts/run_tests_offline.py       # same, with the network blocked
 
 # Cache admin
