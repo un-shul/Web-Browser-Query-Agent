@@ -4,8 +4,8 @@ Search goes through Tavily. The previous implementation scraped DuckDuckGo's
 HTML endpoint with a Google fallback; both are now blocked. Verified
 2026-09-19: duckduckgo.com/html and lite.duckduckgo.com/lite both return
 HTTP 202 with an anti-bot page, and Google returns HTTP 200 with no
-extractable result links. So search_duckduckgo() returned [] on every call
-and the pipeline always died at "No search results found".
+extractable result links. So the old search returned [] on every call and the
+pipeline always died at "No search results found".
 
 Content extraction keeps BeautifulSoup as the primary path, because a real
 scrape gets the whole article where a search snippet gets a paragraph. Each
@@ -282,22 +282,3 @@ def fetch_contents(
                 out[i] = PageContent(subset[i].url, subset[i].title, "", "none")
 
     return [p for p in out if p and p.text]
-
-
-# --- Backwards-compatible shims ---------------------------------------------
-# The pre-pipeline API. Nothing in this repository calls these any more: the
-# pipeline uses search() and fetch_contents() directly.
-
-
-def search_duckduckgo(query: str, max_results: int = 5, max_retries: int = 3) -> List[str]:
-    """Deprecated: returns bare URLs. Kept so existing callers keep working."""
-    try:
-        return [r.url for r in search(query, max_results=max_results).results]
-    except SearchError as exc:
-        log.error("%s", exc)
-        return []
-
-
-def scrape_page(url: str, timeout: int = 10) -> str:
-    """Deprecated: no provider fallback available when called with a bare URL."""
-    return fetch_content(SearchResult(url=url), timeout=timeout).text
