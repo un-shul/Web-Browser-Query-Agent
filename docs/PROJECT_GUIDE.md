@@ -877,14 +877,39 @@ to trust at volume.
 
 ### "What is the hardest bug you hit?"
 
-The one where a bulk rename corrupted two API response keys *and* the test that
-would have caught it, identically, so the suite stayed green while the deployed
-endpoint returned the wrong field names. I found it by reading the live
-response. The fix was to assert the full key set rather than spot-check names,
-so the test cannot drift in step with the code.
+The cache's safety check was set up to skip exactly the cases it existed for.
 
-The lesson generalised: I had three separate failures from verifying against
-something adjacent to the real thing rather than the real thing.
+To keep LLM calls down, the verifier had a fast path in front of it: a cached
+answer at 0.93 cosine or above was accepted outright, on the assumption that
+anything that similar was the same question. I chose 0.93 from intuition.
+Measuring real pairs while building it showed that was wrong in the worst
+possible way: "is coffee good for your health" against "is coffee **bad** for
+your health" scores 0.954, and "flights Delhi→Mumbai" against "Mumbai→Delhi"
+scores 0.997. Both clear the fast path, so the most dangerous mismatches would
+have been served without the verifier ever seeing them.
+
+Sending them to the verifier instead did not fix it. It accepted the coffee pair
+three times running, even with the conflict named in the prompt, reasoning that
+a health overview "covers both risks and benefits". So those two decisions were
+taken away from the model: `mismatch.py` rejects opposite terms and reversed
+direction in code, before the fast path, at no cost. Quantity changes (2024 vs
+2025, under 50000 vs under 100000) stayed with the verifier, because it judged
+those correctly. Result: 11/11 on the near-miss benchmark, with 4 LLM calls.
+
+It came back when production moved to Gemini embeddings. Re-measuring the same
+13 pairs showed every score had shifted up: unrelated questions reached 0.704,
+past MiniLM's 0.60 floor, and a real paraphrase (0.968) scored below a quantity
+conflict (0.971). Each embedder now has its own thresholds, and production's
+auto-accept is near-exact-match only, at 0.995. The text-based guard ended up
+mattering more with the better model, because it is the one check the
+embeddings cannot move.
+
+The lesson: measure before choosing a threshold, and do not leave a decision
+with a model you have measured getting it wrong.
+
+(For a testing-process story instead, see the bulk rename in §11: it corrupted
+two API keys and the test that checked them in the same way, so the suite
+stayed green.)
 
 ### "Why Flask and server-rendered HTML rather than React?"
 
